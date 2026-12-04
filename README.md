@@ -108,7 +108,7 @@ In the reconciliation dialog, under **"Also use relevant details from other colu
 
 **Title + year is the recommended combination** — it is fast (no extra API calls) and handles the vast majority of cases well. Adding director or country improves accuracy for ambiguous titles but will slow down reconciliation, as additional API calls are made per candidate.
 
-If you supply a director and none of TMDB's credited directors matches, the film stays in the candidate list for review instead of being matched automatically. Missing director credits alone do not rule out a match.
+A film credited to a different director won't be matched automatically. If that conflict rules out a title/year shortcut, or if several titles fit, the service compares up to ten films already returned by the year searches. It checks exact titles and years first. A localized title must appear in TMDB's alternative titles or translations; a search hit alone doesn't count. A single film confirmed by title, exact year and director comes first. Ties stay unmarked for review. A query without a director works as before.
 
 **3. Add extra columns via data extension**
 

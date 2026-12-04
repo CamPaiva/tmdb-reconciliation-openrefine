@@ -36,7 +36,7 @@ class DirectorMatchTest(unittest.TestCase):
 
     def test_title_year_shortcut_with_a_different_director(self):
         self.assertEqual(self.search(EN_GARDE, 2024, "Nelicia Low", [director("Michael Yu")],
-                                     shortcut=True), (100, False))
+                                     shortcut=True), (70, False))
 
     def test_either_codirector_can_match_without_accents(self):
         crew = [director("Other Person"), director("Tereza Nvotová")]
