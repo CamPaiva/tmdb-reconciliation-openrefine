@@ -108,6 +108,8 @@ In the reconciliation dialog, under **"Also use relevant details from other colu
 
 **Title + year is the recommended combination** — it is fast (no extra API calls) and handles the vast majority of cases well. Adding director or country improves accuracy for ambiguous titles but will slow down reconciliation, as additional API calls are made per candidate.
 
+If you supply a director and none of TMDB's credited directors matches, the film stays in the candidate list for review instead of being matched automatically. Missing director credits alone do not rule out a match.
+
 **3. Add extra columns via data extension**
 
 Once your titles are reconciled, you can pull in additional data from TMDB:

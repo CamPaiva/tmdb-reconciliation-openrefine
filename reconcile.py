@@ -166,6 +166,16 @@ def score_director(tmdb_credits, input_director):
         return 0
 
 
+def director_evidence(credits, director):
+    bonus = score_director(credits, director)
+    # Missing credits can also score -10. Veto only if there are names to compare.
+    conflict = bonus < 0 and bool(normalize_title(director)) and any(
+        m.get("job") == "Director" and normalize_title(m.get("name") or "")
+        for m in credits.get("crew", [])
+    )
+    return bonus, conflict
+
+
 def score_country(tmdb_details, input_country):
     """
     Bonus/penalty based on production country match.
@@ -252,7 +262,7 @@ def search_tmdb(query, year=None, director=None, country=None):
 
     Strategy:
       1. Year-scoped searches (year±1) if year provided.
-      2. Auto-match if exactly one candidate matches title + year exactly.
+      2. Return a sole title/year hit; flag it unless director credits conflict.
       3. General (no-year) search to fill remaining candidate pool.
       4. Score each candidate on title, year, director, country.
       5. Set match=True based on confidence thresholds.
@@ -283,8 +293,12 @@ def search_tmdb(query, year=None, director=None, country=None):
 
         if len(exact) == 1:
             m = exact[0]
+            conflict = False
+            if isinstance(director, str) and normalize_title(director):
+                _, credits = get_movie_details(m["id"])
+                _, conflict = director_evidence(credits, director)
             return [{"id": str(m["id"]), "name": m["title"],
-                     "score": 100, "match": True,
+                     "score": 100, "match": not conflict,
                      "type": [{"id": "movie", "name": "Movie"}]}]
 
     # --- Step 3: General search ---
@@ -295,6 +309,7 @@ def search_tmdb(query, year=None, director=None, country=None):
 
     # --- Step 4: Score each candidate ---
     results = []
+    conflicting_ids = set()
     for movie in all_movies[:10]:
         base_score    = 60 if titles_match(movie.get("title", ""), query) else 30
         tmdb_year_str = movie.get("release_date", "")[:4]
@@ -303,8 +318,10 @@ def search_tmdb(query, year=None, director=None, country=None):
         director_bonus = country_bonus = 0
         if director or country:
             details, credits = get_movie_details(movie["id"])
-            director_bonus   = score_director(credits, director)
-            country_bonus    = score_country(details, country)
+            director_bonus, conflict = director_evidence(credits, director)
+            country_bonus = score_country(details, country)
+            if conflict:
+                conflicting_ids.add(str(movie["id"]))
 
         final_score = min(100, max(0, base_score + year_bonus + director_bonus + country_bonus))
         results.append({
@@ -319,6 +336,8 @@ def search_tmdb(query, year=None, director=None, country=None):
     # Sole exact-title match → auto-accept. Multiple candidates → require ≥80.
     high_conf = [r for r in results if r["score"] >= 60]
     for result in results:
+        if result["id"] in conflicting_ids:
+            continue
         if len(high_conf) == 1 and result["score"] >= 60:
             result["match"] = True
         else:
