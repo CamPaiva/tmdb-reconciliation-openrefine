@@ -166,6 +166,16 @@ def score_director(tmdb_credits, input_director):
         return 0
 
 
+def director_evidence(credits, director):
+    bonus = score_director(credits, director)
+    # Missing credits can also score -10. Veto only if there are names to compare.
+    conflict = bonus < 0 and bool(normalize_title(director)) and any(
+        m.get("job") == "Director" and normalize_title(m.get("name") or "")
+        for m in credits.get("crew", [])
+    )
+    return bonus, conflict
+
+
 def score_country(tmdb_details, input_country):
     """
     Bonus/penalty based on production country match.
@@ -246,13 +256,91 @@ def search_tmdb_api(query, year=None):
 # Core reconciliation logic
 # ---------------------------------------------------------------------------
 
+CANDIDATE_LIMIT = 10
+
+
+def scored_candidate(movie, title_hit, year_bonus, director_bonus, country_bonus):
+    score = (60 if title_hit else 30) + year_bonus + director_bonus + country_bonus
+    return {"id": str(movie["id"]), "name": movie["title"],
+            "score": min(100, max(0, score)), "match": False,
+            "type": [{"id": "movie", "name": "Movie"}]}
+
+
+def has_movie_title(movie, query):
+    return any(titles_match(title, query) for title in
+               (movie.get("title"), movie.get("original_title")) if title)
+
+
+def has_local_title(details, query):
+    # A search hit or a translated overview is not evidence of a matching title.
+    def records(key, field):
+        section = details.get(key)
+        rows = section.get(field) if isinstance(section, dict) else None
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    titles = [r.get("title") for r in records("alternative_titles", "titles")]
+    titles += [r["data"].get("title") for r in records("translations", "translations")
+               if isinstance(r.get("data"), dict)]
+    return any(titles_match(title, query) for title in titles if isinstance(title, str) and title)
+
+
+def disambiguate(movies, query, year, director, country, prefetched):
+    """Reconsider the year-scoped results before spending the ten detail lookups."""
+    def priority(movie):
+        release = (movie.get("release_date") or "")[:4]
+        if has_movie_title(movie, query):
+            if release == str(year):
+                return 0
+            if release.isdigit() and abs(int(release) - int(year)) == 1:
+                return 1
+        return 2 if release == str(year) else 3
+
+    ordered = sorted(movies, key=priority)  # stable within a tier
+    results, confirmed, unresolved = [], [], []
+    for movie in ordered[:CANDIDATE_LIMIT]:
+        mid = movie["id"]
+        title_hit = has_movie_title(movie, query)
+        release = (movie.get("release_date") or "")[:4]
+        same_year = release == str(year)
+        if mid in prefetched:
+            details, credits = prefetched[mid]
+        elif same_year and not title_hit:
+            details, credits = get_movie_details(mid, append="credits,alternative_titles,translations")
+            title_hit = has_movie_title(details, query) or has_local_title(details, query)
+        else:
+            details, credits = get_movie_details(mid)
+        director_bonus, conflict = director_evidence(credits, director)
+        row = scored_candidate(movie, title_hit, score_year(release, year), director_bonus,
+                               score_country(details, country))
+        results.append(row)
+        if same_year and title_hit and director_bonus > 0:
+            confirmed.append((row, priority(movie)))
+        elif same_year and not conflict:
+            if title_hit:
+                # A known title/year rival with missing credits remains a peer,
+                # even if its title came from a translation rather than search.
+                unresolved.append(0)
+            elif not details and not credits:
+                unresolved.append(priority(movie))
+
+    # An uninspected peer must not turn a tie into a unique match either.
+    if len(ordered) > CANDIDATE_LIMIT:
+        unresolved.append(priority(ordered[CANDIDATE_LIMIT]))
+    if len(confirmed) == 1:
+        row, tier = confirmed[0]
+        if not unresolved or tier < min(unresolved):
+            row["match"] = True
+    return sorted(results, key=lambda row: (row["match"], row["score"]), reverse=True)
+
+
 def search_tmdb(query, year=None, director=None, country=None):
     """
     Search TMDB and return a scored, ranked list of candidates for OpenRefine.
 
     Strategy:
       1. Year-scoped searches (year±1) if year provided.
-      2. Auto-match if exactly one candidate matches title + year exactly.
+      2. Return a sole title/year hit unless its director conflicts. With a
+         supplied director, disambiguate conflicting or multiple hits by credits.
       3. General (no-year) search to fill remaining candidate pool.
       4. Score each candidate on title, year, director, country.
       5. Set match=True based on confidence thresholds.
@@ -272,20 +360,30 @@ def search_tmdb(query, year=None, director=None, country=None):
 
         # --- Step 2: Auto-match on unambiguous title+year hit ---
         exact = []
+        has_director = isinstance(director, str) and bool(normalize_title(director))
         for movie in all_movies:
-            tmdb_yr = movie.get("release_date", "")[:4]
+            tmdb_yr = (movie.get("release_date") or "")[:4]
             try:
                 year_close = abs(int(tmdb_yr) - int(year)) <= 1
             except (ValueError, TypeError):
                 year_close = False
-            if titles_match(movie.get("title", ""), query) and year_close:
+            title_hit = has_movie_title(movie, query) if has_director else titles_match(movie.get("title", ""), query)
+            if year_close and title_hit:
                 exact.append(movie)
 
-        if len(exact) == 1:
+        # Only the existing display-title shortcut can accept without scoring.
+        if len(exact) == 1 and titles_match(exact[0].get("title", ""), query):
             m = exact[0]
+            if has_director:
+                detail = get_movie_details(m["id"])
+                _, conflict = director_evidence(detail[1], director)
+                if conflict:
+                    return disambiguate(all_movies, query, year, director, country, {m["id"]: detail})
             return [{"id": str(m["id"]), "name": m["title"],
                      "score": 100, "match": True,
                      "type": [{"id": "movie", "name": "Movie"}]}]
+        if has_director and len(exact) > 1:
+            return disambiguate(all_movies, query, year, director, country, {})
 
     # --- Step 3: General search ---
     for movie in search_tmdb_api(query):
@@ -295,30 +393,28 @@ def search_tmdb(query, year=None, director=None, country=None):
 
     # --- Step 4: Score each candidate ---
     results = []
-    for movie in all_movies[:10]:
-        base_score    = 60 if titles_match(movie.get("title", ""), query) else 30
-        tmdb_year_str = movie.get("release_date", "")[:4]
+    conflicting_ids = set()
+    for movie in all_movies[:CANDIDATE_LIMIT]:
+        title_hit = titles_match(movie.get("title", ""), query)
+        tmdb_year_str = (movie.get("release_date") or "")[:4]
         year_bonus    = score_year(tmdb_year_str, year)
 
         director_bonus = country_bonus = 0
         if director or country:
             details, credits = get_movie_details(movie["id"])
-            director_bonus   = score_director(credits, director)
-            country_bonus    = score_country(details, country)
+            director_bonus, conflict = director_evidence(credits, director)
+            country_bonus = score_country(details, country)
+            if conflict:
+                conflicting_ids.add(str(movie["id"]))
 
-        final_score = min(100, max(0, base_score + year_bonus + director_bonus + country_bonus))
-        results.append({
-            "id":    str(movie["id"]),
-            "name":  movie["title"],
-            "score": final_score,
-            "match": False,
-            "type":  [{"id": "movie", "name": "Movie"}]
-        })
+        results.append(scored_candidate(movie, title_hit, year_bonus, director_bonus, country_bonus))
 
     # --- Step 5: Set match flags ---
     # Sole exact-title match → auto-accept. Multiple candidates → require ≥80.
     high_conf = [r for r in results if r["score"] >= 60]
     for result in results:
+        if result["id"] in conflicting_ids:
+            continue
         if len(high_conf) == 1 and result["score"] >= 60:
             result["match"] = True
         else:
